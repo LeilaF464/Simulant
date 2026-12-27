@@ -1,0 +1,27 @@
+name: Build Simulant
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build DLL
+        run: dotnet publish Simulant/Simulant.csproj -c Release -o artifacts
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: Simulant-DLL
+          path: artifacts/
+          if-no-files-found: error
