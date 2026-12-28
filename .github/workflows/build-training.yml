@@ -1,0 +1,91 @@
+name: Build Simulant Training
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Official Simulant tag or commit (default: verified 0.6.2.0 source)'
+        required: true
+        default: 'bbbccc1f60121f6344629d659c9ba0120578fd4e'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout independent training sources
+        uses: actions/checkout@v4
+        with:
+          path: training-repo
+          persist-credentials: false
+      - name: Checkout clean official source and dependencies
+        uses: actions/checkout@v4
+        with:
+          repository: MnFeN/Simulant
+          ref: ${{ inputs.upstream_ref }}
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - name: Install training presets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:GITHUB_WORKSPACE 'training-repo/TrainingExtensions.zip'
+          $expanded = Join-Path $env:RUNNER_TEMP 'simulant-training-sources'
+          Expand-Archive -LiteralPath $archive -DestinationPath $expanded -Force
+          $src = Join-Path $expanded 'TrainingExtensions'
+          $dest = Join-Path $env:GITHUB_WORKSPACE 'upstream/Simulant/Content/Training'
+          $manifest = Get-Content (Join-Path $src 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($manifest.presets.Count -ne 12) { throw 'Expected 12 training presets.' }
+          foreach ($preset in $manifest.presets) {
+            $sourceFile = Join-Path $src $preset.file
+            $destFile = Join-Path $dest $preset.file
+            if (!(Test-Path $sourceFile -PathType Leaf)) { throw "Missing training source: $sourceFile" }
+            if ((Get-FileHash -LiteralPath $sourceFile -Algorithm SHA256).Hash.ToLowerInvariant() -ne $preset.sha256) { throw "Training source hash mismatch: $sourceFile" }
+            if (Test-Path $destFile) { throw "Upstream already contains $($preset.file); review before merging." }
+            Copy-Item -LiteralPath $sourceFile -Destination $destFile
+          }
+          foreach ($f in @('DLibs/Advanced Combat Tracker.dll','FFXIV_ACT_Plugin_CN/SDK/Latest/FFXIV_ACT_Plugin.dll','Simulant/Costura64/SimuMagic.dll')) {
+            if (!(Test-Path (Join-Path "$env:GITHUB_WORKSPACE/upstream" $f))) { throw "Missing dependency: $f" }
+          }
+      - name: Compile and publish official plugin plus training presets
+        shell: pwsh
+        run: |
+          dotnet publish upstream/Simulant/Simulant.csproj -c Release -o artifacts
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed: $LASTEXITCODE" }
+      - name: Verify compiled artifact contains all training preset types
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = (Resolve-Path 'artifacts/Simulant.dll').Path
+          $versionFile = (Get-Content 'artifacts/version.txt' -Raw).Trim()
+          $version = [System.Reflection.AssemblyName]::GetAssemblyName($dll).Version.ToString()
+          if ($version -ne $versionFile) { throw "Assembly version $version does not match $versionFile" }
+          if ($env:UPSTREAM_REF -eq 'bbbccc1f60121f6344629d659c9ba0120578fd4e' -and $version -ne '0.6.2.0') { throw "Unexpected version $version" }
+          Add-Type -AssemblyName System.Reflection.Metadata
+          $stream = [System.IO.File]::OpenRead($dll)
+          $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+          try {
+            $reader = [System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
+            $names = @($reader.TypeDefinitions | ForEach-Object {
+              $d = $reader.GetTypeDefinition($_)
+              $reader.GetString($d.Namespace) + '.' + $reader.GetString($d.Name)
+            })
+            $manifest = Get-Content (Join-Path $env:RUNNER_TEMP 'simulant-training-sources/TrainingExtensions/manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($preset in $manifest.presets) {
+              $name = 'Simulant.Content.Training.' + $preset.type
+              if ($name -notin $names) { throw "Compiled DLL missing $name" }
+              Write-Host "Found $name"
+            }
+            if ('Simulant.Content.Training.StrikingDummy' -notin $names) { throw 'Official training preset missing.' }
+          } finally { $pe.Dispose(); $stream.Dispose() }
+          Get-FileHash -Algorithm SHA256 $dll
+      - name: Upload verified build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Simulant-Training-DLL
+          path: |
+            artifacts/Simulant.dll
+            artifacts/version.txt
+          if-no-files-found: error
